@@ -9,6 +9,7 @@ import { parse } from 'yaml';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const ciPath = path.join(root, '.github/workflows/ci.yml');
 const securityPath = path.join(root, '.github/workflows/security.yml');
+const repositorySecretAuditPath = path.join(root, '.github/workflows/repository-secret-audit.yml');
 const previewPath = path.join(root, '.github/workflows/deploy-preview.yml');
 const publishPath = path.join(root, '.github/workflows/publish-images.yml');
 const stagingPath = path.join(root, '.github/workflows/deploy-staging.yml');
@@ -19,8 +20,10 @@ const commitRangePath = path.join(root, 'scripts/ci/validate-commit-range.ts');
 
 interface WorkflowStep {
   readonly name?: string;
+  readonly run?: string;
   readonly uses?: string;
   readonly with?: Record<string, unknown>;
+  readonly 'continue-on-error'?: boolean;
 }
 
 interface WorkflowJob {
@@ -29,6 +32,7 @@ interface WorkflowJob {
   readonly needs?: string[];
   readonly permissions?: Record<string, string>;
   readonly 'timeout-minutes'?: number;
+  readonly 'continue-on-error'?: boolean;
   readonly steps: WorkflowStep[];
 }
 
@@ -39,6 +43,8 @@ interface Workflow {
     readonly pull_request_target?: unknown;
     readonly workflow_call?: unknown;
     readonly workflow_run?: { readonly workflows: string[]; readonly types: string[] };
+    readonly workflow_dispatch?: unknown;
+    readonly schedule?: { readonly cron: string }[];
   };
   readonly permissions?: Record<string, string>;
   readonly concurrency: {
@@ -324,6 +330,43 @@ test('security scanning is part of the required PR workflow and image scans foll
     await readFile(path.join(root, 'scripts/ci/report-workflow-run.mjs'), 'utf8'),
     /durationMs/,
   );
+});
+
+test('PR secret scanning includes the candidate history and the repository audit keeps scanning all refs', async () => {
+  const prScan = (await workflow(securityPath)).jobs.secrets;
+  assert.equal(prScan.name, 'secret-scan');
+  assert.equal(prScan.steps[0].with?.ref, '${{ github.sha }}');
+  assert.equal(prScan.steps[0].with?.['fetch-depth'], 0);
+  assert.equal(prScan.steps[0].with?.['persist-credentials'], false);
+
+  const repositoryAudit = await workflow(repositorySecretAuditPath);
+  assert.deepEqual(repositoryAudit.permissions, {});
+  assert.ok(repositoryAudit.on.schedule?.length);
+  assert.equal(Object.hasOwn(repositoryAudit.on, 'workflow_dispatch'), true);
+  assert.deepEqual(repositoryAudit.on.workflow_run, {
+    workflows: ['Pull request CI'],
+    types: ['completed'],
+  });
+  const repositoryScan = repositoryAudit.jobs['repository-secrets'];
+  assert.deepEqual(repositoryScan.permissions, { contents: 'read' });
+  assert.match(repositoryScan.steps[0].uses ?? '', /^actions\/checkout@[a-f0-9]{40}$/);
+  assert.equal(repositoryScan.steps[0].with?.ref, 'refs/heads/main');
+  assert.equal(repositoryScan.steps[0].with?.['fetch-depth'], 0);
+  assert.equal(repositoryScan.steps[0].with?.['persist-credentials'], false);
+
+  const prCommand = prScan.steps[1].run ?? '';
+  const repositoryCommand = repositoryScan.steps[1].run ?? '';
+  assert.match(prCommand, /--log-opts='--full-history HEAD'/);
+  assert.match(repositoryCommand, /--log-opts='--full-history --all'/);
+  assert.equal(
+    prCommand.match(/ghcr\.io\/gitleaks\/gitleaks:\S+@sha256:[a-f0-9]{64}/)?.[0],
+    repositoryCommand.match(/ghcr\.io\/gitleaks\/gitleaks:\S+@sha256:[a-f0-9]{64}/)?.[0],
+  );
+  for (const job of [prScan, repositoryScan]) {
+    assert.notEqual(job['continue-on-error'], true);
+    assert.notEqual(job.steps[1]['continue-on-error'], true);
+    assert.match(job.steps[1].run ?? '', /--redact=100.*--exit-code 1/);
+  }
 });
 
 test('staging prepares a manifest only from a successful same-repository publication with no provider credentials', async () => {

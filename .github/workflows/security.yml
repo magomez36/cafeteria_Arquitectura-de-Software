@@ -30,12 +30,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
-      - name: Scan repository history for secrets
+          persist-credentials: false
+      - name: Scan the PR merge commit and its full history for secrets
         run: >-
-          docker run --rm -v "$GITHUB_WORKSPACE:/repo"
+          docker run --rm -v "$GITHUB_WORKSPACE:/repo:ro"
           ghcr.io/gitleaks/gitleaks:v8.30.0@sha256:691af3c7c5a48b16f187ce3446d5f194838f91238f27270ed36eef6359a574d9
-          git --redact --no-banner --exit-code 1 /repo
+          git --log-opts='--full-history HEAD' --redact=100 --no-banner --exit-code 1 /repo
 
   codeql:
     name: codeql
